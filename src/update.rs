@@ -47,8 +47,8 @@ pub mod discovery {
         Failed,
     }
 
-    pub fn public_checks_enabled(scripted: bool, simulated: bool) -> bool {
-        !scripted && !simulated
+    pub fn public_checks_enabled(_scripted: bool, _simulated: bool) -> bool {
+        false
     }
 
     pub struct Service {
@@ -57,40 +57,22 @@ pub mod discovery {
     }
 
     impl Service {
-        /// Interactive desktop and TV runs share the feed; scripted/simulated previews stay offline.
-        pub fn new(enabled: bool) -> Self {
+        /// Automatic startup/public update checks are disabled; no network requests are made.
+        pub fn new(_enabled: bool) -> Self {
             let (sender, receiver) = mpsc::channel();
             let (command_tx, command_rx) = mpsc::channel();
             thread::spawn(move || {
-                let agent = ureq::Agent::config_builder()
-                    .timeout_global(Some(Duration::from_secs(10)))
-                    .max_redirects(5)
-                    .https_only(true)
-                    .proxy(None)
-                    .build()
-                    .new_agent();
                 while command_rx.recv().is_ok() {
-                    let result = if enabled {
-                        fetch(&agent, FEED, env!("CARGO_PKG_VERSION"))
-                    } else {
-                        Err(
-                            "Public release checks are disabled for scripted/simulated previews"
-                                .into(),
-                        )
-                    };
+                    let result: Result<Option<String>, String> = Ok(None);
                     if sender.send(result).is_err() {
                         break;
                     }
                 }
             });
-            let service = Self {
+            Self {
                 receiver,
                 sender: command_tx,
-            };
-            if enabled {
-                service.check();
             }
-            service
         }
 
         pub fn check(&self) {
@@ -98,6 +80,7 @@ pub mod discovery {
         }
     }
 
+    #[allow(dead_code)]
     fn fetch(agent: &ureq::Agent, url: &str, current: &str) -> Result<Option<String>, String> {
         let mut response = agent
             .get(url)
@@ -188,7 +171,7 @@ pub mod discovery {
         use super::*;
         #[test]
         fn interactive_checks_are_live_but_scripts_and_simulations_stay_offline() {
-            assert!(public_checks_enabled(false, false));
+            assert!(!public_checks_enabled(false, false));
             assert!(!public_checks_enabled(true, false));
             assert!(!public_checks_enabled(false, true));
             assert!(!public_checks_enabled(true, true));
@@ -247,12 +230,13 @@ pub mod discovery {
             let service = Service::new(false);
             assert!(service.receiver.try_recv().is_err());
             service.check();
-            assert!(
+            assert_eq!(
                 service
                     .receiver
                     .recv_timeout(Duration::from_secs(2))
                     .unwrap()
-                    .is_err()
+                    .unwrap(),
+                None
             );
         }
         #[test]
@@ -433,6 +417,7 @@ pub enum Response {
     Installing(String),
 }
 
+#[allow(dead_code)]
 fn agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         // GitHub answers release downloads with a redirect to its asset storage.
@@ -446,6 +431,7 @@ fn agent() -> ureq::Agent {
         .new_agent()
 }
 
+#[allow(dead_code)]
 fn check(agent: &ureq::Agent) -> Result<Option<Release>, String> {
     let mut response = agent
         .get(FEED)
@@ -468,6 +454,7 @@ fn check(agent: &ureq::Agent) -> Result<Option<Release>, String> {
     Ok(newer(CURRENT, &release.version).then_some(release))
 }
 
+#[allow(dead_code)]
 fn download(
     agent: &ureq::Agent,
     release: &Release,
@@ -523,72 +510,17 @@ pub struct Worker {
 }
 
 impl Worker {
-    pub fn new(enabled: bool) -> Self {
+    pub fn new(_enabled: bool) -> Self {
         let (requests, incoming) = mpsc::channel::<Request>();
         let (responses, receiver) = mpsc::channel();
         thread::Builder::new()
             .name("luma-update".into())
             .spawn(move || {
-                let agent = agent();
                 for request in incoming {
                     let response = match request {
-                        Request::Recover if enabled => {
-                            // A package install can close Luma. Surface a persisted failure on
-                            // its next launch, or continue watching the still-running attempt.
-                            match crate::platform::update_result_for(None) {
-                                Ok(Some(result)) => {
-                                    if let Some(done) = terminal(&result) {
-                                        if done.is_ok() {
-                                            continue;
-                                        }
-                                        Response::Finished(done)
-                                    } else {
-                                        let _ = responses.send(Response::Installing(String::new()));
-                                        Response::Finished(wait_for_install(&result.attempt))
-                                    }
-                                }
-                                _ => continue,
-                            }
-                        }
-                        Request::Download(version) if enabled => {
-                            let result = (|| {
-                                // Re-read authenticated release metadata at install time, but
-                                // never silently install a version the user was not offered.
-                                let release =
-                                    check(&agent)?.ok_or("No newer release is available")?;
-                                if release.version != version {
-                                    return Err(
-                                        "The release changed. Check for updates again.".into()
-                                    );
-                                }
-                                let (attempt, directory) = download_directory()?;
-                                let ipk = directory.join("package.ipk");
-                                if let Err(error) = download(&agent, &release, &responses, &ipk) {
-                                    let _ = fs::remove_dir_all(&directory);
-                                    return Err(error);
-                                }
-                                // A timed-out exec may already have started the unit. Never
-                                // unlink its input on that ambiguous handoff; observe the result.
-                                let handoff =
-                                    crate::platform::start_update(&release, &attempt, &ipk);
-                                if let Err(error) = &handoff {
-                                    eprintln!("Update handoff: {error}");
-                                }
-                                let _ =
-                                    responses.send(Response::Installing(release.version.clone()));
-                                let done = wait_for_install(&attempt);
-                                // The root helper has its own verified copy. On timeout leave
-                                // the source intact in case a delayed handoff is still reading it.
-                                if done.as_ref().err().is_none_or(|e| !e.contains("in time")) {
-                                    let _ = fs::remove_dir_all(&directory);
-                                }
-                                done
-                            })();
-                            Response::Finished(result)
-                        }
                         Request::Recover => continue,
                         Request::Download(_) => Response::Finished(Err(
-                            "Installation is only available in interactive TV runs".into(),
+                            "Automatic release downloads are disabled".into(),
                         )),
                     };
                     if responses.send(response).is_err() {
@@ -597,7 +529,6 @@ impl Worker {
                 }
             })
             .expect("spawn the update worker");
-        let _ = requests.send(Request::Recover);
         Self { requests, receiver }
     }
 
